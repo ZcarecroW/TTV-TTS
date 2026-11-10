@@ -60,7 +60,7 @@ const entries = (file) => {
 };
 
 /** What's still missing for a preset to be 100 % finished. */
-function missing(preset, plan, voices) {
+function missing(preset, plan, voices, library) {
   const left = { voices: 0, unchecked: 0, odd: 0 };
   for (const lang of plan.request.languages) {
     for (const d of preset.defs) {
@@ -68,7 +68,12 @@ function missing(preset, plan, voices) {
       const e = voices.get(key);
       if (!e) left.voices++;
       else if (!e.quality) left.unchecked++;
-      else if (e.quality.score < FLAG && !e.quality.kept && (plan.improves[key] ?? 0) < MAX_IMPROVES) left.odd++;
+      else if (e.quality.score < FLAG && !e.quality.kept) {
+        // only what the plan will still improve (plan.rs): voices in VCP get
+        // two rounds, archived ones come back only if they never had one
+        const rounds = plan.improves[key] ?? 0;
+        if (library.has(key) ? rounds < MAX_IMPROVES : rounds === 0) left.odd++;
+      }
     }
   }
   return left;
@@ -85,9 +90,10 @@ try {
   process.exit(0);
 }
 const plan = JSON.parse(readFileSync(join(meta, "plan.json"), "utf8"));
-const voices = new Map([...entries(join(meta, "archive.jsonl")), ...entries(join(meta, "library.jsonl"))]);
+const library = entries(join(meta, "library.jsonl"));
+const voices = new Map([...entries(join(meta, "archive.jsonl")), ...library]);
 const published = new Set(existsSync(marker) ? JSON.parse(readFileSync(marker, "utf8")) : []);
-const report = plan.request.presets.map((p) => ({ id: p.id, left: missing(p, plan, voices) }));
+const report = plan.request.presets.map((p) => ({ id: p.id, left: missing(p, plan, voices, library) }));
 const finished = report.filter((r) => !r.left.voices && !r.left.unchecked && !r.left.odd).map((r) => r.id);
 if (statusOnly) {
   for (const r of report) console.log(`${r.id.padEnd(22)} ${published.has(r.id) ? "online" : finished.includes(r.id) ? "finished" : `${r.left.voices} voices missing, ${r.left.unchecked} unchecked, ${r.left.odd} to improve`}`);
