@@ -107,7 +107,9 @@ pub fn decode_flac(flac: &[u8]) -> Result<(Vec<f32>, u32), String> {
     Ok((out, rate))
 }
 
-/// Writes a pack: samples as they come, the manifest at the end.
+/// Writes a pack: samples as they come, the manifest at the end. The same
+/// voices always give the same bytes (no clock in it), so an upload that
+/// stopped can tell from the checksum which packs are online already.
 pub struct PackWriter {
     zip: zip::ZipWriter<File>,
     manifest: PackManifest,
@@ -117,16 +119,22 @@ pub struct PackWriter {
 impl PackWriter {
     pub fn create(path: &Path, title: &str, app: &str, presets: Vec<PackPreset>) -> Result<Self, String> {
         let file = File::create(path).map_err(err)?;
-        let manifest = PackManifest { format: FORMAT.into(), version: VERSION, created: chrono::Utc::now().timestamp(), app: app.into(), title: title.into(), presets, voices: Vec::new() };
+        // `created` is the newest voice's time (see `add`)
+        let manifest = PackManifest { format: FORMAT.into(), version: VERSION, created: 0, app: app.into(), title: title.into(), presets, voices: Vec::new() };
         Ok(Self { zip: zip::ZipWriter::new(file), manifest, path: path.to_path_buf() })
     }
 
-    /// FLAC is compressed already: stored as it is.
+    /// FLAC is compressed already: stored as it is. A fixed entry time (zip's
+    /// 1980 default), not the clock: with zip's "time" feature on, the
+    /// default would be now.
     fn options() -> zip::write::SimpleFileOptions {
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(false)
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(false).last_modified_time(zip::DateTime::default())
     }
 
-    pub fn add(&mut self, mut voice: PackVoice, flac: &[u8]) -> Result<(), String> {
+    /// `created`: when the voice was made (unix seconds); the pack is as old
+    /// as its newest voice.
+    pub fn add(&mut self, mut voice: PackVoice, flac: &[u8], created: i64) -> Result<(), String> {
+        self.manifest.created = self.manifest.created.max(created);
         voice.file = format!("voices/{}.flac", voice.key.replace(':', "_"));
         self.zip.start_file(voice.file.as_str(), Self::options()).map_err(err)?;
         self.zip.write_all(flac).map_err(err)?;
@@ -164,13 +172,14 @@ mod tests {
         let flac = crate::audio::flac(&samples, 24_000).unwrap();
         let preset = PackPreset { id: "u-test".into(), name: "Test".into(), builtin: false, text: "#ttv-tts preset v1\nname: Test\n---\nMia|f|27|Bright, quick voice.".into() };
         let mut w = PackWriter::create(&path, "Test pack", "2.0.0", vec![preset]).unwrap();
-        w.add(voice("v1", "de"), &flac).unwrap();
-        w.add(voice("v1", "en"), &flac).unwrap();
+        w.add(voice("v1", "de"), &flac, 1_793_000_000).unwrap();
+        w.add(voice("v1", "en"), &flac, 1_793_000_500).unwrap();
         assert_eq!(w.voices(), 2);
         w.finish().unwrap();
 
         let m = read_manifest(&path).unwrap();
         assert_eq!((m.title.as_str(), m.voices.len(), m.presets.len()), ("Test pack", 2, 1));
+        assert_eq!(m.created, 1_793_000_500, "as old as the newest voice");
         assert_eq!(m.voices[0].file, "voices/v1_de.flac");
         let mut r = PackReader::open(&path).unwrap();
         let (bytes, back, rate) = r.sample(&m.voices[1].file).unwrap();
@@ -192,6 +201,32 @@ mod tests {
         let mut w = PackWriter::create(&path, "x", "2.0.0", vec![]).unwrap();
         w.manifest.voices.push(PackVoice { file: "../../evil".into(), ..voice("v1", "de") });
         assert!(w.finish().is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The same voices give the same bytes, whenever they're written: the
+    /// publish script skips packs GitHub already has by their checksum.
+    #[test]
+    fn same_voices_same_bytes() {
+        let dir = std::env::temp_dir().join(format!("ttv-pack-same-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let flac = crate::audio::flac(&[0.1; 2_400], 24_000).unwrap();
+        let write = |name: &str| {
+            let path = dir.join(name);
+            let mut w = PackWriter::create(&path, "Same", "2.4.0", vec![]).unwrap();
+            w.add(voice("v1", "de"), &flac, 1_793_000_000).unwrap();
+            w.add(voice("v2", "de"), &flac, 1_793_000_100).unwrap();
+            w.finish().unwrap();
+            std::fs::read(path).unwrap()
+        };
+        let a = write("a.ttvpack");
+        let b = write("b.ttvpack");
+        assert_eq!(a, b);
+        // no clock in the zip either (DOS times have 2 s steps: a sleep would be slow)
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(a)).unwrap();
+        for i in 0..zip.len() {
+            assert_eq!(zip.by_index(i).unwrap().last_modified(), Some(zip::DateTime::default()));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

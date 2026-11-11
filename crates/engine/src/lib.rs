@@ -510,7 +510,7 @@ impl Engine {
                 level: e.level,
                 quality: e.quality.clone(),
             };
-            w.add(voice, &flac)?;
+            w.add(voice, &flac, e.created)?;
         }
         if w.voices() == 0 {
             let _ = std::fs::remove_file(&path);

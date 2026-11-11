@@ -15,6 +15,7 @@
     "proxy:build": "npm run tauri --workspace @ttv-tts/proxy -- build",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
+    "test:packs": "node --test scripts/voice-packs.test.mjs",
     "icons": "node scripts/icons/export.mjs",
     "docs": "node docs/site/build.mjs",
     "docs:serve": "node docs/site/build.mjs --serve"
