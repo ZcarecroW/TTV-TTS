@@ -114,8 +114,9 @@ impl Listening {
             remember(inner, Some(found));
             let _turn = ttv_vcp::background_turn("/ttv/models").await;
             enter(vcp, found).await;
+            // armed while the turn is held: chat right after finds it
+            this.arm();
         }
-        this.arm();
         this
     }
 
@@ -131,27 +132,46 @@ impl Listening {
         }
     }
 
-    /// Before every clip: after chat, the phase goes on where it was.
-    pub(crate) async fn keep_ready(&self) {
+    /// What a clip of the phase says; one dropped connection is tried once
+    /// more.
+    pub(crate) async fn transcribe(&self, wav: &[u8], lang: &langs::DesignLang) -> Result<String, crate::Trouble> {
+        let mut heard = self.clip(wav, lang).await;
+        if matches!(heard, Err(crate::Trouble::Down(_))) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            heard = self.clip(wav, lang).await;
+        }
+        heard
+    }
+
+    /// Ready again after chat, the clip, armed again: in one turn. With a
+    /// turn of its own for each, chat could come in between – the clip then
+    /// loaded speech recognition next to chat's voice model, and the end of
+    /// the phase took it as released.
+    async fn clip(&self, wav: &[u8], lang: &langs::DesignLang) -> Result<String, crate::Trouble> {
+        let turn = ttv_vcp::background_turn("/api/v1/transcription/start?sync=true").await;
         if self.released.swap(false, Ordering::SeqCst)
             && let Some((_, _, found)) = &self.plan
         {
-            let _turn = ttv_vcp::background_turn("/ttv/models").await;
             enter(&self.vcp, *found).await;
         }
+        let heard = crate::transcribe(&self.vcp, &turn, wav, lang).await;
         self.arm();
+        heard
     }
 
-    /// The phase is over, however it ended.
+    /// The phase is over, however it ended. The turn first: a chat request
+    /// waiting now goes first and still releases speech recognition.
     pub(crate) async fn end(self, inner: &Inner) {
+        let Some((clip, lang, found)) = &self.plan else {
+            ttv_vcp::before_next_chat(None);
+            return;
+        };
+        let _turn = ttv_vcp::background_turn("/ttv/models").await;
         ttv_vcp::before_next_chat(None);
-        if let Some((clip, lang, found)) = &self.plan {
-            if !self.released.load(Ordering::SeqCst) {
-                let _turn = ttv_vcp::background_turn("/ttv/models").await;
-                leave(&self.vcp, clip, lang, *found).await;
-            }
-            remember(inner, None);
+        if !self.released.load(Ordering::SeqCst) {
+            leave(&self.vcp, clip, lang, *found).await;
         }
+        remember(inner, None);
     }
 }
 
@@ -169,6 +189,9 @@ mod tests {
     struct Vcp {
         low: AtomicBool,
         calls: Mutex<Vec<String>>,
+        /// The next "off" brings a chat request along, right then.
+        chat_on_off: AtomicBool,
+        chat: Mutex<Option<tokio::task::JoinHandle<()>>>,
     }
 
     type S = State<Arc<Vcp>>;
@@ -181,6 +204,16 @@ mod tests {
         let on = q.get("enabled").is_some_and(|x| x == "true");
         v.low.store(on, Ordering::SeqCst);
         v.calls.lock().unwrap().push(if on { "on" } else { "off" }.into());
+        if !on && v.chat_on_off.swap(false, Ordering::SeqCst) {
+            let w = v.clone();
+            *v.chat.lock().unwrap() = Some(tokio::spawn(async move {
+                let turn = ttv_vcp::turn("/api/v1/generation/clone").await;
+                w.calls.lock().unwrap().push("chat".into());
+                drop(turn);
+            }));
+            // it's waiting for its turn before this answer arrives
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         axum::Json(serde_json::json!({ "success": true }))
     }
 
@@ -207,21 +240,31 @@ mod tests {
         let l = Listening::begin(&e.inner, &vcp, Some(b"clip"), lang).await;
         assert_eq!(calls(), "off", "stays loaded between clips");
         assert_eq!(e.inner.stats.lock().low_vram_was, Some(true), "known after a crash");
-        l.keep_ready().await;
-        assert_eq!(calls(), "", "nothing to do between clips");
+        l.transcribe(b"take", lang).await.unwrap();
+        assert_eq!(calls(), "clip", "nothing else between clips");
 
         // chat: speech recognition goes first, it waits for nothing else
         drop(ttv_vcp::turn("/api/v1/generation/clone").await);
         assert_eq!(calls(), "on clip");
         assert!(v.low.load(Ordering::SeqCst));
 
-        // the phase goes on where it was
-        l.keep_ready().await;
-        assert_eq!(calls(), "off");
+        // the phase goes on where it was: ready again, then the clip
+        l.transcribe(b"take", lang).await.unwrap();
+        assert_eq!(calls(), "off clip");
         drop(ttv_vcp::turn("/api/v1/generation/clone").await);
         assert_eq!(calls(), "on clip", "and chat comes first again");
-        l.keep_ready().await;
-        assert_eq!(calls(), "off");
+
+        // chat that comes while the phase gets ready again waits for the clip
+        // and then finds speech recognition released. It used to get in
+        // between: the clip loaded speech recognition next to chat's voice
+        // model ("off on clip chat clip").
+        v.chat_on_off.store(true, Ordering::SeqCst);
+        l.transcribe(b"take", lang).await.unwrap();
+        let chat = v.chat.lock().unwrap().take().expect("chat came along");
+        chat.await.unwrap();
+        assert_eq!(calls(), "off clip on clip chat");
+        l.transcribe(b"take", lang).await.unwrap();
+        assert_eq!(calls(), "off clip", "ready again after that chat");
 
         // the end: released, and the setting is back
         l.end(&e.inner).await;

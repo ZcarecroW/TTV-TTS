@@ -302,6 +302,19 @@ impl Client {
         serde_json::from_slice(&bytes).map_err(|e| Error::Decode(format!("{e}: {}", preview(&bytes))))
     }
 
+    /// A POST within a turn the caller holds already (`post` would wait for
+    /// another one, and never get it): work that has to follow something
+    /// else at VCP without chat in between.
+    pub async fn post_in_turn<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        _turn: &Turn,
+        path: &str,
+        body: &B,
+        timeout: Duration,
+    ) -> Result<T, Error> {
+        self.send(self.request(Method::POST, path).json(body).timeout(timeout)).await
+    }
+
     pub async fn put<B: Serialize + ?Sized, T: DeserializeOwned>(
         &self,
         path: &str,

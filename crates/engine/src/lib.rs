@@ -821,6 +821,7 @@ struct Transcript {
 }
 
 /// Why a VCP call didn't give what it should.
+#[derive(Debug)]
 pub(crate) enum Trouble {
     /// VCP didn't answer (restarting, gone): retry the batch later.
     Down(String),
@@ -849,9 +850,10 @@ impl From<&str> for Trouble {
     }
 }
 
-pub(crate) async fn transcribe(vcp: &ttv_vcp::Client, wav: &[u8], l: &langs::DesignLang) -> Result<String, Trouble> {
+/// What a clip says. The caller holds the turn: see `models::Listening`.
+pub(crate) async fn transcribe(vcp: &ttv_vcp::Client, turn: &ttv_vcp::Turn, wav: &[u8], l: &langs::DesignLang) -> Result<String, Trouble> {
     let body = serde_json::json!({ "audio_base64": base64::engine::general_purpose::STANDARD.encode(wav), "language": l.vcp });
-    let t: Transcript = vcp.post("/api/v1/transcription/start?sync=true", &body, STUCK).await?;
+    let t: Transcript = vcp.post_in_turn(turn, "/api/v1/transcription/start?sync=true", &body, STUCK).await?;
     if !t.success {
         return Err(Trouble::Failed(t.error.unwrap_or_else(|| "speech recognition failed".into())));
     }

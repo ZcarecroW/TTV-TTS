@@ -4,14 +4,14 @@
 //! → save + prime (speaking model) → review (speech recognition).
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use base64::Engine as _;
 use ttv_link::{JobKind, JobRequest, JobState, LibraryEntry, Quality, VoiceDef};
 
 use crate::quality::{self, Analysis, FLAG};
 use crate::models::Listening;
-use crate::{ATTEMPTS, BATCH, DESIGNING, Inner, LISTENING, MAX_WER, MAX_WER_CJK, Spoken, Trouble, audio, design, instruct, langs, mix_levels, save_voice, transcribe};
+use crate::{ATTEMPTS, BATCH, DESIGNING, Inner, LISTENING, MAX_WER, MAX_WER_CJK, Spoken, Trouble, audio, design, instruct, langs, mix_levels, save_voice};
 
 pub(crate) struct Take {
     pub wav: Vec<u8>,
@@ -248,7 +248,7 @@ fn finish(inner: &Inner, id: &str, job: &crate::StoredJob) {
 }
 
 /// The speech check of a batch. False if the job was paused or cancelled.
-async fn listen_to_takes(inner: &Inner, vcp: &ttv_vcp::Client, id: &str, req: &JobRequest, items: &mut [Item], listening: &Listening, todo: usize) -> Result<bool, String> {
+async fn listen_to_takes(inner: &Inner, id: &str, req: &JobRequest, items: &mut [Item], listening: &Listening, todo: usize) -> Result<bool, String> {
     let (mut heard_any, mut last_failure) = (false, None);
     for it in items.iter_mut() {
         if !it.lang.asr {
@@ -270,10 +270,9 @@ async fn listen_to_takes(inner: &Inner, vcp: &ttv_vcp::Client, id: &str, req: &J
             }
             let l = name.clone();
             inner.update(id, |j| j.view.current = Some(l));
-            listening.keep_ready().await;
             let take = &mut it.takes[i];
             let t = Instant::now();
-            match transcribe_retry(vcp, &take.wav, lang).await {
+            match listening.transcribe(&take.wav, lang).await {
                 Ok(heard) => {
                     inner.speed_sample(LISTENING, t.elapsed().as_secs_f32());
                     heard_any = true;
@@ -357,7 +356,7 @@ async fn compute(inner: &Inner, vcp: &ttv_vcp::Client, id: &str, req: &JobReques
         if todo > 0 {
             let first = items.iter().filter(|it| it.lang.asr).find_map(|it| it.takes.iter().find(|t| plausible(t)).map(|t| (t.wav.clone(), it.lang)));
             let listening = Listening::begin(inner, vcp, first.as_ref().map(|f| f.0.as_slice()), first.as_ref().map_or(items[0].lang, |f| f.1)).await;
-            let heard = listen_to_takes(inner, vcp, id, req, items, &listening, todo).await;
+            let heard = listen_to_takes(inner, id, req, items, &listening, todo).await;
             listening.end(inner).await;
             if !heard? {
                 return Ok(0);
@@ -544,9 +543,8 @@ async fn compute(inner: &Inner, vcp: &ttv_vcp::Client, id: &str, req: &JobReques
             let it = &items[fresh[k].item];
             let l = label(it);
             inner.update(id, |j| j.view.current = Some(l));
-            listening.keep_ready().await;
             let new_wer = if it.lang.asr {
-                match transcribe_retry(vcp, &fresh[k].spoken.wav, it.lang).await {
+                match listening.transcribe(&fresh[k].spoken.wav, it.lang).await {
                     Ok(heard) => Some(langs::error_rate(it.lang.verify, &heard, it.lang.code)),
                     Err(Trouble::Down(e)) => {
                         delete_candidates(vcp, &fresh[k..], improving).await;
@@ -656,9 +654,8 @@ async fn double_check(inner: &Inner, vcp: &ttv_vcp::Client, id: &str, voices: Ve
         let Some(s) = s else { continue };
         let l = v.label.clone();
         inner.update(id, |j| j.view.current = Some(l));
-        listening.keep_ready().await;
         let wer = if v.lang.asr {
-            match transcribe_retry(vcp, &s.wav, v.lang).await {
+            match listening.transcribe(&s.wav, v.lang).await {
                 Ok(heard) => Some(langs::error_rate(v.lang.text, &heard, v.lang.code)),
                 Err(Trouble::Down(e)) => return Err(e),
                 Err(Trouble::Failed(_)) => None,
@@ -692,15 +689,6 @@ async fn delete_candidates(vcp: &ttv_vcp::Client, fresh: &[Fresh], improving: bo
     }
 }
 
-async fn transcribe_retry(vcp: &ttv_vcp::Client, wav: &[u8], lang: &langs::DesignLang) -> Result<String, Trouble> {
-    // One dropped connection shouldn't cost the batch: try once more.
-    let mut heard = transcribe(vcp, wav, lang).await;
-    if matches!(heard, Err(Trouble::Down(_))) {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        heard = transcribe(vcp, wav, lang).await;
-    }
-    heard
-}
 
 /// What the review heard of one voice in its speaking phase.
 struct Heard {
@@ -763,7 +751,6 @@ async fn review(inner: &Inner, vcp: &ttv_vcp::Client, id: &str, items: Vec<Item>
         }
         let l = label(it);
         inner.update(id, |j| j.view.current = Some(l));
-        listening.keep_ready().await;
         let old = it.old.clone().expect("review items exist");
         let Some(Heard { analysis, text, wav, spoken, failure }) = h else {
             inner.update(id, |j| {
@@ -777,7 +764,7 @@ async fn review(inner: &Inner, vcp: &ttv_vcp::Client, id: &str, items: Vec<Item>
         let reference_text = text.unwrap_or_else(|| it.lang.text.to_string());
         let mut reference_wer = old.wer;
         if reference_wer.is_none() && it.lang.asr {
-            match transcribe_retry(vcp, &wav, it.lang).await {
+            match listening.transcribe(&wav, it.lang).await {
                 Ok(h) => {
                     let w = langs::error_rate(&reference_text, &h, it.lang.code);
                     // way off: VCP's stored text isn't what the sample says
@@ -788,7 +775,7 @@ async fn review(inner: &Inner, vcp: &ttv_vcp::Client, id: &str, items: Vec<Item>
             }
         }
         let new_wer = match &spoken {
-            Some(s) if it.lang.asr => match transcribe_retry(vcp, &s.wav, it.lang).await {
+            Some(s) if it.lang.asr => match listening.transcribe(&s.wav, it.lang).await {
                 Ok(h) => Some(langs::error_rate(it.lang.verify, &h, it.lang.code)),
                 Err(Trouble::Down(e)) => return Err(e),
                 Err(Trouble::Failed(_)) => None,
